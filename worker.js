@@ -1,4 +1,4 @@
-// worker.js - Cloudflare Workers (Discord Key System + Role Verify)
+// worker.js - Cloudflare Workers (Discord Key System + Owner-Locked Key Setter)
 
 const INTERACTION_PING = 1;
 const INTERACTION_APPLICATION_COMMAND = 2;
@@ -7,7 +7,6 @@ const INTERACTION_MODAL_SUBMIT = 5;
 
 const RESPONSE_PONG = 1;
 const RESPONSE_CHANNEL_MESSAGE = 4;
-const RESPONSE_DEFERRED_CHANNEL_MESSAGE = 5;
 const RESPONSE_MODAL = 9;
 
 const COMPONENT_ACTION_ROW = 1;
@@ -21,9 +20,13 @@ const TEXT_INPUT_SHORT = 1;
 
 const EPHEMERAL_FLAG = 64;
 
-// メモリフォールバック（KV未バインド時のテスト用）
-const memoryVerifiedUsers = new Set();
-const memoryResetCounts = new Map();
+// KV未バインド時のフォールバック（再起動・別エッジで消える場合あり）
+const memoryState = {
+  ownerId: null,
+  activeKey: null,
+  verifiedUsers: new Set(),
+  resetCounts: new Map(),
+};
 
 function hexToBytes(hex) {
   const clean = (hex || "").trim();
@@ -44,8 +47,7 @@ async function verifyDiscordSignature(publicKeyHex, signatureHex, timestamp, raw
       false,
       ["verify"]
     );
-    const encoder = new TextEncoder();
-    const message = encoder.encode(timestamp + rawBody);
+    const message = new TextEncoder().encode(timestamp + rawBody);
     return await crypto.subtle.verify("Ed25519", key, hexToBytes(signatureHex), message);
   } catch {
     return false;
@@ -59,14 +61,11 @@ function jsonResponse(data, status = 200) {
   });
 }
 
-function getAllowedKeys(env) {
-  const raw = env.VALID_KEYS || "BANANA-KEY-2026,VIP-DEMO-999";
-  return new Set(
-    raw
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean)
-  );
+function ephemeralText(content) {
+  return jsonResponse({
+    type: RESPONSE_CHANNEL_MESSAGE,
+    data: { content, flags: EPHEMERAL_FLAG },
+  });
 }
 
 function getScriptPayload(env) {
@@ -74,6 +73,80 @@ function getScriptPayload(env) {
     env.SCRIPT_PAYLOAD ||
     `-- Protected Lua Loader\nloadstring(game:HttpGet("https://example.com/loader.lua"))()`
   );
+}
+
+async function getOwnerId(env) {
+  if (env.AUTH_KV) {
+    return await env.AUTH_KV.get("owner_id");
+  }
+  return memoryState.ownerId;
+}
+
+async function claimOwnerIfUnset(env, userId) {
+  if (!userId) return null;
+  const current = await getOwnerId(env);
+  if (current) return current;
+  if (env.AUTH_KV) {
+    await env.AUTH_KV.put("owner_id", userId);
+  } else {
+    memoryState.ownerId = userId;
+  }
+  return userId;
+}
+
+async function getActiveKey(env) {
+  if (env.AUTH_KV) {
+    const k = await env.AUTH_KV.get("active_key");
+    if (k) return k;
+  } else if (memoryState.activeKey) {
+    return memoryState.activeKey;
+  }
+  const fallback = (env.VALID_KEYS || "BANANA-KEY-2026")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)[0];
+  return fallback || "BANANA-KEY-2026";
+}
+
+async function setActiveKey(env, newKey) {
+  if (env.AUTH_KV) {
+    await env.AUTH_KV.put("active_key", newKey);
+  } else {
+    memoryState.activeKey = newKey;
+  }
+}
+
+async function isUserVerified(env, userId) {
+  if (env.AUTH_KV) {
+    return Boolean(await env.AUTH_KV.get(`verified:${userId}`));
+  }
+  return memoryState.verifiedUsers.has(userId);
+}
+
+async function setUserVerified(env, userId, keyUsed) {
+  const record = JSON.stringify({ key: keyUsed, verifiedAt: new Date().toISOString() });
+  if (env.AUTH_KV) {
+    await env.AUTH_KV.put(`verified:${userId}`, record);
+  } else {
+    memoryState.verifiedUsers.add(userId);
+  }
+}
+
+async function getResetCount(env, userId) {
+  if (env.AUTH_KV) {
+    return Number((await env.AUTH_KV.get(`resets:${userId}`)) || "0");
+  }
+  return memoryState.resetCounts.get(userId) || 0;
+}
+
+async function incrementResetCount(env, userId) {
+  const next = (await getResetCount(env, userId)) + 1;
+  if (env.AUTH_KV) {
+    await env.AUTH_KV.put(`resets:${userId}`, String(next));
+  } else {
+    memoryState.resetCounts.set(userId, next);
+  }
+  return next;
 }
 
 function buildPanelEmbed() {
@@ -93,10 +166,8 @@ function buildPanelEmbed() {
       "**Provider**",
       "aa",
     ].join("\n"),
-    color: 0xfacc15, // 画像に合わせた黄色い左枠
-    footer: {
-      text: "Key System | Cloudflare Workers",
-    },
+    color: 0xfacc15,
+    footer: { text: "Key System | Owner-Locked" },
   };
 }
 
@@ -105,47 +176,17 @@ function buildPanelComponents() {
     {
       type: COMPONENT_ACTION_ROW,
       components: [
-        {
-          type: COMPONENT_BUTTON,
-          style: BUTTON_PRIMARY,
-          label: "Redeem Key",
-          custom_id: "btn_redeem_key",
-        },
-        {
-          type: COMPONENT_BUTTON,
-          style: BUTTON_SECONDARY,
-          label: "Get Script",
-          custom_id: "btn_get_script",
-        },
-        {
-          type: COMPONENT_BUTTON,
-          style: BUTTON_SECONDARY,
-          label: "Mobile",
-          custom_id: "btn_mobile_dm",
-        },
+        { type: COMPONENT_BUTTON, style: BUTTON_PRIMARY, label: "Redeem Key", custom_id: "btn_redeem_key" },
+        { type: COMPONENT_BUTTON, style: BUTTON_SECONDARY, label: "Get Script", custom_id: "btn_get_script" },
+        { type: COMPONENT_BUTTON, style: BUTTON_SECONDARY, label: "Mobile", custom_id: "btn_mobile_dm" },
       ],
     },
     {
       type: COMPONENT_ACTION_ROW,
       components: [
-        {
-          type: COMPONENT_BUTTON,
-          style: BUTTON_SECONDARY,
-          label: "Get Role",
-          custom_id: "btn_get_role",
-        },
-        {
-          type: COMPONENT_BUTTON,
-          style: BUTTON_DANGER,
-          label: "Reset HWID",
-          custom_id: "btn_reset_hwid",
-        },
-        {
-          type: COMPONENT_BUTTON,
-          style: BUTTON_SECONDARY,
-          label: "Get Stats",
-          custom_id: "btn_get_stats",
-        },
+        { type: COMPONENT_BUTTON, style: BUTTON_SECONDARY, label: "Get Role", custom_id: "btn_get_role" },
+        { type: COMPONENT_BUTTON, style: BUTTON_DANGER, label: "Reset HWID", custom_id: "btn_reset_hwid" },
+        { type: COMPONENT_BUTTON, style: BUTTON_SECONDARY, label: "Get Stats", custom_id: "btn_get_stats" },
       ],
     },
   ];
@@ -166,9 +207,9 @@ function buildRedeemModal() {
               custom_id: "input_key",
               label: "Enter your key",
               style: TEXT_INPUT_SHORT,
-              placeholder: "BANANA-KEY-2026",
+              placeholder: "キーを入力",
               required: true,
-              min_length: 3,
+              min_length: 1,
               max_length: 128,
             },
           ],
@@ -178,39 +219,31 @@ function buildRedeemModal() {
   };
 }
 
-async function isUserVerified(env, userId) {
-  if (env.AUTH_KV) {
-    const val = await env.AUTH_KV.get(`verified:${userId}`);
-    return Boolean(val);
-  }
-  return memoryVerifiedUsers.has(userId);
-}
-
-async function setUserVerified(env, userId, keyUsed) {
-  const record = JSON.stringify({ key: keyUsed, verifiedAt: new Date().toISOString() });
-  if (env.AUTH_KV) {
-    await env.AUTH_KV.put(`verified:${userId}`, record);
-  } else {
-    memoryVerifiedUsers.add(userId);
-  }
-}
-
-async function getResetCount(env, userId) {
-  if (env.AUTH_KV) {
-    const val = await env.AUTH_KV.get(`resets:${userId}`);
-    return Number(val || "0");
-  }
-  return memoryResetCounts.get(userId) || 0;
-}
-
-async function incrementResetCount(env, userId) {
-  const next = (await getResetCount(env, userId)) + 1;
-  if (env.AUTH_KV) {
-    await env.AUTH_KV.put(`resets:${userId}`, String(next));
-  } else {
-    memoryResetCounts.set(userId, next);
-  }
-  return next;
+function buildSetKeyModal() {
+  return {
+    type: RESPONSE_MODAL,
+    data: {
+      custom_id: "modal_set_key",
+      title: "Set Auth Key (Owner Only)",
+      components: [
+        {
+          type: COMPONENT_ACTION_ROW,
+          components: [
+            {
+              type: COMPONENT_TEXT_INPUT,
+              custom_id: "input_new_key",
+              label: "新しい認証キー",
+              style: TEXT_INPUT_SHORT,
+              placeholder: "例: MY-SECRET-KEY-01",
+              required: true,
+              min_length: 1,
+              max_length: 128,
+            },
+          ],
+        },
+      ],
+    },
+  };
 }
 
 async function discordApi(env, path, method = "GET", body = null) {
@@ -238,50 +271,34 @@ async function assignVerifiedRole(env, guildId, userId) {
   if (!targetGuild || !roleId) {
     return { ok: false, message: "GUILD_ID または VERIFIED_ROLE_ID が未設定です。" };
   }
-  const r = await discordApi(
-    env,
-    `/guilds/${targetGuild}/members/${userId}/roles/${roleId}`,
-    "PUT"
-  );
-  if (r.ok || r.status === 204) {
-    return { ok: true, message: "ロールを付与しました。" };
-  }
-  return { ok: false, message: `ロール付与に失敗しました (${r.status})。Botの権限とロール順位を確認してください。` };
+  const r = await discordApi(env, `/guilds/${targetGuild}/members/${userId}/roles/${roleId}`, "PUT");
+  if (r.ok || r.status === 204) return { ok: true, message: "ロールを付与しました。" };
+  return { ok: false, message: `ロール付与に失敗しました (${r.status})。` };
 }
 
 async function sendScriptDm(env, userId) {
-  const dmChannel = await discordApi(env, "/users/@me/channels", "POST", {
-    recipient_id: userId,
-  });
+  const dmChannel = await discordApi(env, "/users/@me/channels", "POST", { recipient_id: userId });
   if (!dmChannel.ok || !dmChannel.data?.id) {
-    return { ok: false, message: "DMを開けませんでした。サーバーのプライバシー設定でDMを許可してください。" };
+    return { ok: false, message: "DMを開けませんでした。DM受信を許可してください。" };
   }
   const msg = await discordApi(env, `/channels/${dmChannel.data.id}/messages`, "POST", {
     content: `**Mobile Script Delivery**\n\`\`\`lua\n${getScriptPayload(env)}\n\`\`\``,
   });
-  if (!msg.ok) {
-    return { ok: false, message: "DM送信に失敗しました。" };
-  }
+  if (!msg.ok) return { ok: false, message: "DM送信に失敗しました。" };
   return { ok: true, message: "DMにスクリプトを送信しました。" };
-}
-
-function ephemeralText(content) {
-  return jsonResponse({
-    type: RESPONSE_CHANNEL_MESSAGE,
-    data: {
-      content,
-      flags: EPHEMERAL_FLAG,
-    },
-  });
 }
 
 async function handleSetupRequest(url, env) {
   const channelId = url.searchParams.get("channel");
+  const starterId = url.searchParams.get("owner"); // 任意: 起動者IDを明示指定したい場合
   if (!channelId) {
     return jsonResponse({ error: "channel パラメータが必要です。例: /setup?channel=チャンネルID" }, 400);
   }
   if (!env.DISCORD_BOT_TOKEN) {
     return jsonResponse({ error: "DISCORD_BOT_TOKEN が未設定です。" }, 500);
+  }
+  if (starterId && !(await getOwnerId(env))) {
+    await claimOwnerIfUnset(env, starterId);
   }
   const res = await discordApi(env, `/channels/${channelId}/messages`, "POST", {
     embeds: [buildPanelEmbed()],
@@ -306,24 +323,24 @@ export default {
     const signature = request.headers.get("X-Signature-Ed25519") || "";
     const timestamp = request.headers.get("X-Signature-Timestamp") || "";
 
-    const valid = await verifyDiscordSignature(
-      env.DISCORD_PUBLIC_KEY,
-      signature,
-      timestamp,
-      rawBody
-    );
-    if (!valid) {
+    if (!(await verifyDiscordSignature(env.DISCORD_PUBLIC_KEY, signature, timestamp, rawBody))) {
       return new Response("Invalid request signature", { status: 401 });
     }
 
     const interaction = JSON.parse(rawBody);
+    const userId = interaction.member?.user?.id || interaction.user?.id || "";
+    const guildId = interaction.guild_id || env.GUILD_ID || "";
 
     if (interaction.type === INTERACTION_PING) {
       return jsonResponse({ type: RESPONSE_PONG });
     }
 
     if (interaction.type === INTERACTION_APPLICATION_COMMAND) {
-      if (interaction.data?.name === "panel") {
+      const cmdName = interaction.data?.name || "";
+
+      if (cmdName === "panel") {
+        // まだ起動者（owner）が決まっていなければ、最初に /panel を起動した人をロック
+        const ownerId = await claimOwnerIfUnset(env, userId);
         return jsonResponse({
           type: RESPONSE_CHANNEL_MESSAGE,
           data: {
@@ -332,11 +349,21 @@ export default {
           },
         });
       }
+
+      if (cmdName === "setkey") {
+        const ownerId = await getOwnerId(env);
+        if (!ownerId) {
+          await claimOwnerIfUnset(env, userId);
+          return jsonResponse(buildSetKeyModal());
+        }
+        if (userId !== ownerId) {
+          return ephemeralText("❌ このBotを起動した人以外はキーを変更できません。");
+        }
+        return jsonResponse(buildSetKeyModal());
+      }
+
       return ephemeralText("不明なコマンドです。");
     }
-
-    const userId = interaction.member?.user?.id || interaction.user?.id || "";
-    const guildId = interaction.guild_id || env.GUILD_ID || "";
 
     if (interaction.type === INTERACTION_MESSAGE_COMPONENT) {
       const customId = interaction.data?.custom_id || "";
@@ -351,9 +378,7 @@ export default {
         if (!verified) {
           return ephemeralText("❌ キーが未認証です。先に **Redeem Key** から正しいキーを入力してください。");
         }
-        return ephemeralText(
-          `✅ 認証済みです。スクリプトはこちら:\n\`\`\`lua\n${getScriptPayload(env)}\n\`\`\``
-        );
+        return ephemeralText(`✅ 認証済みです。\n\`\`\`lua\n${getScriptPayload(env)}\n\`\`\``);
       }
 
       if (customId === "btn_mobile_dm") {
@@ -377,15 +402,17 @@ export default {
           return ephemeralText("❌ キーが未認証です。先に **Redeem Key** から正しいキーを入力してください。");
         }
         const count = await incrementResetCount(env, userId);
-        return ephemeralText(`🔄 HWIDをリセットしました（累計リセット回数: ${count}）。`);
+        return ephemeralText(`🔄 HWIDをリセットしました（累計: ${count}）。`);
       }
 
       if (customId === "btn_get_stats") {
         const resets = await getResetCount(env, userId);
+        const ownerId = await getOwnerId(env);
         return ephemeralText(
           [
             "📊 **Key Statistics**",
             `• Status: ${verified ? "Verified ✅" : "Unverified ❌"}`,
+            `• Owner Locked: ${ownerId === userId ? "Yes (You)" : "Yes"}`,
             `• HWID Resets: ${resets}`,
           ].join("\n")
         );
@@ -393,18 +420,27 @@ export default {
     }
 
     if (interaction.type === INTERACTION_MODAL_SUBMIT) {
-      if (interaction.data?.custom_id === "modal_redeem_key") {
-        const rows = interaction.data?.components || [];
-        const inputVal =
-          rows[0]?.components?.[0]?.value?.trim() || "";
-        const allowed = getAllowedKeys(env);
+      const modalId = interaction.data?.custom_id || "";
 
-        if (!allowed.has(inputVal)) {
-          return ephemeralText("❌ キーが間違っています。正しいキーを入力してから **Get Script** / **Mobile** を押してください。");
+      if (modalId === "modal_set_key") {
+        const ownerId = await getOwnerId(env);
+        if (ownerId && userId !== ownerId) {
+          return ephemeralText("❌ このBotを起動した人以外はキーを変更できません。");
         }
+        const newKey = interaction.data?.components?.[0]?.components?.[0]?.value?.trim() || "";
+        if (!newKey) return ephemeralText("❌ 空のキーは設定できません。");
+        await setActiveKey(env, newKey);
+        return ephemeralText(`🔑 認証キーを更新しました（オーナー限定）。`);
+      }
 
+      if (modalId === "modal_redeem_key") {
+        const inputVal = interaction.data?.components?.[0]?.components?.[0]?.value?.trim() || "";
+        const activeKey = await getActiveKey(env);
+        if (inputVal !== activeKey) {
+          return ephemeralText("❌ キーが間違っています。正しいキーを入力してください。");
+        }
         await setUserVerified(env, userId, inputVal);
-        return ephemeralText("✅ キー認証に成功しました！**Get Script** または **Mobile** からスクリプトを受け取れます。");
+        return ephemeralText("✅ キー認証成功！**Get Script** または **Mobile** から受け取れます。");
       }
     }
 
