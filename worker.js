@@ -152,3 +152,4 @@ export default {
     return jsonResponse({ type: RESPONSE_UPDATE_MESSAGE });
   },
 };
+
